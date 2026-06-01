@@ -1,0 +1,160 @@
+---
+- name: Provisionning 2 AWS EC2 Instances
+  hosts: local
+  gather_facts: false
+  vars_files:
+    - vault.yml
+
+  tasks:
+    - name: Provisioning builder
+      amazon.aws.ec2_instance:
+        region: "{{ aws_region }}"
+        name: "java-app-builder"
+        key_name: "KEYNAME"
+        instance_type: "t3.micro"
+        image_id: "ami-0c55b159cbfafe1f0"
+        security_group: "default"
+        tags:
+          Role: "builder"
+          Project: "java-app"
+        wait: yes
+        wait_timeout: 300
+        state: present
+      register: builder
+
+    - name: Provisioning runner
+      amazon.aws.ec2_instance:
+        region: "{{ aws_region }}"
+        name: "java-app-runner"
+        key_name: "KEYNAME"
+        instance_type: "t3.micro"
+        image_id: "ami-0c55b159cbfafe1f0"
+        security_group: "default"
+        tags:
+          Role: "runner"
+          Project: "java-app"
+        wait: yes
+        wait_timeout: 300
+        state: present
+      register: runner
+
+    - name: Adding builder host to builder hosts
+      add_host:
+        hostname: "{{ builder.instances[0].public_ip_address }}"
+        groups: builders
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/.ssh/my-aws-key.pem"
+        ansible_python_interpreter: /usr/bin/python3
+      when: builder.instances[0].public_ip_address is defined
+
+    - name: Adding runner host to app hosts
+      add_host:
+        hostname: "{{ runner.instances[0].public_ip_address }}"
+        groups: runners
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/.ssh/my-aws-key.pem"
+        ansible_python_interpreter: /usr/bin/python3
+      when: runner.instances[0].public_ip_address is defined
+
+- name: Building artifacts on builder
+  hosts: builders
+  become: yes
+  gather_facts: yes
+  vars_files:
+    - vault.yml
+
+  tasks:   
+    - name: Installing docker and git
+      apt:
+        name:
+          - docker.io
+          - git
+        state: present
+        update_cache: yes
+
+    - name: Allow ubuntu user to control docker
+      user:
+        name: ubuntu
+        groups: docker
+        append: yes
+
+    - name: Cloning repo artifacts
+      git:
+        repo: "https://github.com/electedfx/DevOpsSchool1.git"
+        dest: "/home/ubuntu/app"
+        version: main
+        force: yes
+      become_user: ubuntu
+
+    - name: Logging into dockerhub
+      community.docker.docker_login:
+        registry_url: https://hub.docker.com/
+        username: "{{ docker_hub_username }}"
+        password: "{{ docker_hub_password }}"
+        state: present
+        reauthorize: yes
+      no_log: true
+      become_user: ubuntu
+
+    - name: Building artefacts
+      community.docker.docker_image:
+        build:
+          path: "/home/ubuntu/app"
+          pull: yes                   
+        name: "{{ docker_hub_username }}/java_app"
+        tag: latest
+        source: build
+        push: yes                      
+        state: present
+      become_user: ubuntu
+      register: build_result
+
+- name: Running app on a app server
+  hosts: runners
+  become: yes
+  gather_facts: yes
+  vars_files:
+    - vault.yml
+
+  tasks:
+     - name: Installing docker engine
+      apt:
+        name: docker.io
+        state: present
+        update_cache: yes
+
+    - name: Allow ubuntu user to control docker
+      user:
+        name: ubuntu
+        groups: docker
+        append: yes
+
+    - name: Logging into dockerhub
+      community.docker.docker_login:
+        registry_url: https://hub.docker.com/
+        username: "{{ docker_hub_username }}"
+        password: "{{ docker_hub_password }}"
+        state: present
+      no_log: true
+      become_user: ubuntu
+      ignore_errors: yes 
+
+    - name: Pulling image
+      community.docker.docker_image:
+        name: "{{ docker_hub_username }}/java_app"
+        tag: latest
+        source: pull
+        state: present
+      become_user: ubuntu
+
+    - name: Starting app
+      community.docker.docker_container:
+        name: java_app
+        image: "{{ docker_hub_username }}/java_app:latest"
+        state: started
+        restart_policy: always
+        ports:
+          - "8080:8080"
+        recreate: true         
+        image_name_mismatch: recreate
+      become_user: ubuntu
